@@ -6,7 +6,43 @@
 
 import { createToken, EmbeddedActionsParser, EOF, IToken, TokenType } from "chevrotain"
 import { LLStarLookaheadStrategy } from "./all-star-lookahead"
+import { createATN } from "./atn"
 import { describe, expect, it } from "vitest"
+
+describe("ATN", () => {
+    const A = createToken({ name: "A", pattern: "a" })
+    const B = createToken({ name: "B", pattern: "b" })
+
+    class SequenceParser extends EmbeddedActionsParser {
+        constructor() {
+            super([A, B])
+            this.performSelfAnalysis()
+        }
+
+        Main = this.RULE("Main", () => {
+            this.CONSUME(A)
+            this.SUBRULE(this.Other)
+            this.CONSUME(B)
+        })
+
+        Other = this.RULE("Other", () => {
+            this.CONSUME(A)
+            this.CONSUME(B)
+        })
+    }
+
+    const atn = createATN(Object.values(new SequenceParser().getGAstProductions()))
+
+    it("Should number the states uniquely, even though building a sequence removes states", () => {
+        expect(atn.states.map(e => e.stateNumber)).toEqual(atn.states.map((_, index) => index))
+    })
+
+    it("Should link the end of a rule to the follow states of its call sites", () => {
+        const [main, other] = Array.from(atn.ruleToStopState.values())
+        expect(main.transitions).toHaveLength(0)
+        expect(other.transitions.map(e => e.target)).toEqual([atn.callSites["Main_Other_0"]])
+    })
+})
 
 describe("ATN Simulator", () => {
 
@@ -337,6 +373,213 @@ describe("ATN Simulator", () => {
 
         it("Should terminate and parse a recursive input", () => {
             expect(parse(Id, Comma, Id, Semi)).toEqual([])
+        })
+    })
+
+    describe("Outer context depending on the entry rule", () => {
+        const A = createToken({ name: "A", pattern: "a" })
+        const B = createToken({ name: "B", pattern: "b" })
+        const C = createToken({ name: "C", pattern: "c" })
+        const X = createToken({ name: "X", pattern: "x" })
+
+        // Unconsumed input is reported as a `NotAllInputParsedException` of the entry rule
+        function parse<P extends EmbeddedActionsParser>(parser: P, entry: (parser: P) => void, ...tokens: TokenType[]) {
+            parser.input = tokens.map(e => createRegularToken(e))
+            entry(parser)
+            return parser.errors.map(e => e.name)
+        }
+
+        // The option conflicts with the tokens following `Inner` in `Main`.
+        // Those don't follow if `Inner` itself is the entry rule.
+        class DirectInvocationParser extends EmbeddedActionsParser {
+            constructor() {
+                super([A, B, C], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({ logging: () => {} })
+                })
+                this.performSelfAnalysis()
+            }
+
+            Main = this.RULE("Main", () => {
+                this.SUBRULE(this.Inner)
+                this.CONSUME(B)
+                this.CONSUME(C)
+            })
+
+            Inner = this.RULE("Inner", () => {
+                this.CONSUME(A)
+                this.OPTION(() => {
+                    this.CONSUME(B)
+                    this.CONSUME(C)
+                })
+            })
+        }
+
+        it("Should enter an option of a directly invoked rule which also has call sites", () => {
+            const parser = new DirectInvocationParser()
+            expect(parse(parser, p => p.Inner(), A, B, C)).toEqual([])
+            expect(parse(parser, p => p.Inner(), A)).toEqual([])
+        })
+
+        it("Should keep the predictions for different entry rules apart", () => {
+            const parser = new DirectInvocationParser()
+            expect(parse(parser, p => p.Inner(), A, B, C)).toEqual([])
+            expect(parse(parser, p => p.Main(), A, B, C)).toEqual([])
+            expect(parse(parser, p => p.Main(), A, B, C, B, C)).toEqual([])
+            expect(parse(parser, p => p.Inner(), A, B, C)).toEqual([])
+        })
+
+        // `Main` and `Other` both call `R`, but only one of them is part of the actual context
+        class MultipleEntryRulesParser extends EmbeddedActionsParser {
+            constructor() {
+                super([A, B, C], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({ logging: () => {} })
+                })
+                this.performSelfAnalysis()
+            }
+
+            Main = this.RULE("Main", () => {
+                this.SUBRULE(this.R)
+                this.CONSUME(B)
+            })
+
+            Other = this.RULE("Other", () => {
+                this.SUBRULE(this.R)
+            })
+
+            R = this.RULE("R", () => {
+                this.CONSUME(A)
+                this.OPTION(() => this.CONSUME(B))
+            })
+        }
+
+        it("Should ignore the end of rules which are not part of the actual context", () => {
+            const parser = new MultipleEntryRulesParser()
+            expect(parse(parser, p => p.Main(), A, B)).toEqual([])
+            expect(parse(parser, p => p.Other(), A, B)).toEqual([])
+            expect(parse(parser, p => p.Other(), A)).toEqual([])
+        })
+
+        class ExplicitEOFParser extends EmbeddedActionsParser {
+            constructor() {
+                super([A, B, C], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({ logging: () => {} })
+                })
+                this.performSelfAnalysis()
+            }
+
+            Main = this.RULE("Main", () => {
+                this.SUBRULE(this.R)
+            })
+
+            Other = this.RULE("Other", () => {
+                this.SUBRULE(this.R)
+                this.CONSUME(B)
+                this.CONSUME(EOF)
+            })
+
+            R = this.RULE("R", () => {
+                this.CONSUME(A)
+                this.OPTION(() => this.CONSUME(B))
+            })
+        }
+
+        it("Should not prefer an explicit EOF of another entry rule over the end of the actual one", () => {
+            const parser = new ExplicitEOFParser()
+            expect(parse(parser, p => p.Main(), A, B)).toEqual([])
+            expect(parse(parser, p => p.Other(), A, B)).toEqual([])
+        })
+
+        // Both call sites of `R` are reachable from `Main`: The option has to be entered at
+        // the first one and skipped at the second one, which only the rule stack can tell apart
+        class CallSiteParser extends EmbeddedActionsParser {
+            ambiguityReports: string[] = []
+
+            constructor() {
+                super([A, B, C, X], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({
+                        logging: (message) => this.ambiguityReports.push(message)
+                    })
+                })
+                this.performSelfAnalysis()
+            }
+
+            Main = this.RULE("Main", () => {
+                this.OR([
+                    { ALT: () => this.SUBRULE(this.R) },
+                    {
+                        ALT: () => {
+                            this.CONSUME(X)
+                            this.SUBRULE2(this.R)
+                            this.CONSUME(B)
+                            this.CONSUME(EOF)
+                        }
+                    }
+                ])
+            })
+
+            R = this.RULE("R", () => {
+                this.CONSUME(A)
+                this.OPTION(() => this.CONSUME(B))
+            })
+        }
+
+        it("Should decide by the call site on the rule stack", () => {
+            const parser = new CallSiteParser()
+            expect(parse(parser, p => p.Main(), A, B)).toEqual([])
+            expect(parse(parser, p => p.Main(), X, A, B)).toEqual([])
+            expect(parse(parser, p => p.Main(), A, B)).toEqual([])
+            // The decision conflicts across the call sites, but is not ambiguous at any of them
+            expect(parser.ambiguityReports).toHaveLength(0)
+        })
+
+        // The option of `Item` conflicts with the tokens which follow it at one of its call sites only
+        class NestedCallSiteParser extends EmbeddedActionsParser {
+            constructor() {
+                super([A, B, C, X], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({ logging: () => {} })
+                })
+                this.performSelfAnalysis()
+            }
+
+            Main = this.RULE("Main", () => {
+                this.OR([
+                    {
+                        ALT: () => {
+                            this.CONSUME(X)
+                            this.SUBRULE(this.Wrapper)
+                            this.CONSUME(B)
+                            this.CONSUME(C)
+                        }
+                    },
+                    {
+                        ALT: () => {
+                            this.SUBRULE2(this.Wrapper)
+                            this.CONSUME2(C)
+                        }
+                    }
+                ])
+            })
+
+            Wrapper = this.RULE("Wrapper", () => {
+                this.SUBRULE(this.Item)
+            })
+
+            Item = this.RULE("Item", () => {
+                this.CONSUME(A)
+                this.OPTION(() => {
+                    this.CONSUME(B)
+                    this.CONSUME(C)
+                })
+            })
+        }
+
+        it("Should decide by a call site further down the rule stack", () => {
+            const parser = new NestedCallSiteParser()
+            // `B C` belongs to `Main` behind the first call site and to `Item` behind the second one
+            expect(parse(parser, p => p.Main(), X, A, B, C)).toEqual([])
+            expect(parse(parser, p => p.Main(), A, B, C, C)).toEqual([])
+            expect(parse(parser, p => p.Main(), X, A, B, C, B, C)).toEqual([])
+            expect(parse(parser, p => p.Main(), A, C)).toEqual([])
         })
     })
 

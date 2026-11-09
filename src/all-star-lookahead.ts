@@ -33,6 +33,7 @@ import {
     ATN_RULE_STOP,
     AtomTransition,
     buildATNKey,
+    buildCallSiteKey,
     createATN,
     DecisionState,
     EpsilonTransition,
@@ -45,8 +46,17 @@ import {
     DFA,
     DFAState,
     DFA_ERROR,
-    getATNConfigKey
+    equalATNConfigs,
+    getATNConfigHash
 } from "./dfa.js";
+import {
+    EMPTY_CONTEXT,
+    EMPTY_RETURN_STATE,
+    hashCombine,
+    MergeCache,
+    PredictionContext,
+    pushContext
+} from "./prediction-context.js";
 import min from "lodash-es/min.js";
 import flatMap from "lodash-es/flatMap.js";
 import uniqBy from "lodash-es/uniqBy.js";
@@ -56,18 +66,13 @@ import forEach from "lodash-es/forEach.js";
 import isEmpty from "lodash-es/isEmpty.js";
 import reduce from "lodash-es/reduce.js";
 
-// One DFA per predicate set. `callers` assigned on the cache propagates to
-// every DFA it creates, regardless of which predicate set is used.
-type DFACache = {
-    (predicateSet: PredicateSet): DFA
-    callers?: Map<Rule, ATNState[]>
-}
+type DFACache = (predicateSet: PredicateSet) => DFA
 
 export type AmbiguityReport = (message: string) => void;
 
 function createDFACache(startState: DecisionState, decision: number): DFACache {
     const map: Record<string, DFA | undefined> = {}
-    const cache: DFACache = (predicateSet) => {
+    return (predicateSet) => {
         const key = predicateSet.toString()
         let existing = map[key]
         if (existing !== undefined) {
@@ -76,14 +81,12 @@ function createDFACache(startState: DecisionState, decision: number): DFACache {
             existing = {
                 atnStartState: startState,
                 decision,
-                callers: cache.callers,
                 states: {}
             }
             map[key] = existing
             return existing
         }
     }
-    return cache
 }
 
 class PredicateSet {
@@ -111,6 +114,8 @@ interface AdaptivePredictError {
     tokenPath: IToken[]
     possibleTokenTypes: TokenType[]
     actualToken: IToken
+    // An alternative which reached the end of the rule of the decision before the input stopped matching
+    finishedAlt: number | undefined
 }
 
 const EMPTY_PREDICATES = new PredicateSet()
@@ -128,9 +133,6 @@ export class LLStarLookaheadStrategy extends LLkLookaheadStrategy {
     private dfas: DFACache[];
     private logging: AmbiguityReport;
     private incomplete: boolean;
-    // Maps each rule to the follow states of its call sites, used to compute a
-    // decision's true (cross-rule) FOLLOW set for outer-context LL(1) analysis.
-    private callers: Map<Rule, ATNState[]>;
 
     constructor(options?: LLStarLookaheadOptions) {
         super();
@@ -141,7 +143,6 @@ export class LLStarLookaheadStrategy extends LLkLookaheadStrategy {
     override initialize(options: { rules: Rule[] }): void {
         this.atn = createATN(options.rules);
         this.dfas = initATNSimulator(this.atn);
-        this.callers = buildCallers(this.atn);
     }
 
     override validateAmbiguousAlternationAlternatives(): ILookaheadValidationError[] {
@@ -220,12 +221,14 @@ export class LLStarLookaheadStrategy extends LLkLookaheadStrategy {
                     predicates.set(i, gate === undefined || gate.call(this))
                 }
                 const result = adaptivePredict.call(this, dfas, decisionIndex, predicates, logging, incomplete);
-                return typeof result === 'number' ? result : undefined;
+                return typeof result === 'number' ? result : result.finishedAlt;
             }
         } else {
             return function (this: BaseParser) {
                 const result = adaptivePredict.call(this, dfas, decisionIndex, EMPTY_PREDICATES, logging, incomplete);
-                return typeof result === 'number' ? result : undefined;
+                // If no alternative matches the input, take one which at least matches the start of it,
+                // so that the error is reported where it actually occurs
+                return typeof result === 'number' ? result : result.finishedAlt;
             }
         }
     }
@@ -241,7 +244,6 @@ export class LLStarLookaheadStrategy extends LLkLookaheadStrategy {
         const dfas = this.dfas;
         const logging = this.logging;
         const incomplete = this.incomplete;
-        const callers = this.callers;
         const key = buildATNKey(rule, prodType, prodOccurrence);
         const decisionState = this.atn.decisionMap[key];
         const decisionIndex = decisionState.decision;
@@ -298,10 +300,9 @@ export class LLStarLookaheadStrategy extends LLkLookaheadStrategy {
                 return choiceToAlt[nextToken.tokenTypeIdx] === true
               }
             }
-            if (!optionalHasFollowConflict(decisionState, callers)) {
+            if (!optionalHasFollowConflict(decisionState)) {
               return ll1Lookahead
             }
-            dfas[decisionIndex].callers = callers
             // On erroneous input, fall back to the local LL(1) decision,
             // so that the error is reported where it actually occurs
             return buildAdaptivePredict(ll1Lookahead)
@@ -341,31 +342,12 @@ function isLL1Sequence(sequences: (TokenType | undefined)[][], allowEmpty = true
     return true
 }
 
-// Maps each rule to the follow states of its call sites, so a decision's true
-// (cross-rule) FOLLOW set can be computed by continuing into the enclosing context.
-function buildCallers(atn: ATN): Map<Rule, ATNState[]> {
-    const callers = new Map<Rule, ATNState[]>()
-    for (const state of atn.states) {
-        for (const transition of state.transitions) {
-            if (transition instanceof RuleTransition) {
-                let followStates = callers.get(transition.rule)
-                if (followStates === undefined) {
-                    followStates = []
-                    callers.set(transition.rule, followStates)
-                }
-                followStates.push(transition.followState)
-            }
-        }
-    }
-    return callers
-}
-
 // Collects the set of token type indices reachable first from `start`, following
-// epsilon and rule (descend into callee) edges. When `callers` is provided and a
-// rule-stop state is reached, the traversal continues into every caller's follow
-// state, yielding the cross-rule FOLLOW set (outer context). The shared visited
-// set guards against infinite recursion through recursive or transitive follows.
-function firstSet(start: ATNState, callers?: Map<Rule, ATNState[]>): Set<number> {
+// epsilon and rule (descend into callee) edges. With `outerContext`, the traversal
+// continues behind the end of a rule at the follow states of all of its call sites,
+// yielding the cross-rule FOLLOW set. The shared visited set guards against
+// infinite recursion through recursive or transitive follows.
+function firstSet(start: ATNState, outerContext: boolean): Set<number> {
     const result = new Set<number>()
     const visited = new Set<ATNState>()
     const queue: ATNState[] = [start]
@@ -375,13 +357,7 @@ function firstSet(start: ATNState, callers?: Map<Rule, ATNState[]>): Set<number>
             continue
         }
         visited.add(current)
-        if (current.type === ATN_RULE_STOP) {
-            if (callers !== undefined) {
-                const followStates = callers.get(current.rule)
-                if (followStates !== undefined) {
-                    queue.push(...followStates)
-                }
-            }
+        if (current.type === ATN_RULE_STOP && !outerContext) {
             continue
         }
         for (const transition of current.transitions) {
@@ -404,17 +380,14 @@ function firstSet(start: ATNState, callers?: Map<Rule, ATNState[]>): Set<number>
 // that enter (or continue) the production overlap with the tokens that can
 // follow it after exiting. A single lookahead token then cannot decide, so the
 // decision must fall back to LL(*) adaptive prediction.
-function optionalHasFollowConflict(
-    decisionState: DecisionState,
-    callers: Map<Rule, ATNState[]>
-): boolean {
+function optionalHasFollowConflict(decisionState: DecisionState): boolean {
     const enterTransition = decisionState.transitions[0]
     const exitTransition = decisionState.transitions[1]
     if (enterTransition === undefined || exitTransition === undefined) {
         return false
     }
-    const enter = firstSet(enterTransition.target)
-    const exit = firstSet(exitTransition.target, callers)
+    const enter = firstSet(enterTransition.target, false)
+    const exit = firstSet(exitTransition.target, true)
     for (const id of enter) {
         if (exit.has(id)) {
             return true
@@ -432,6 +405,18 @@ function initATNSimulator(atn: ATN): DFACache[] {
     return decisionToDFA;
 }
 
+/**
+ * Predicts the alternative of a decision in two stages, following the ALL(*) algorithm of ANTLR.
+ *
+ * The first stage (SLL) ignores the rule stack of the parser: Wherever the prediction runs into the end
+ * of a rule without knowing its caller, it continues at all call sites of that rule.
+ *
+ * Considering all call sites can result in conflicts which do not exist in the actual context.
+ * Once the first stage runs into a conflict, the second stage (LL) starts over with the rule stack of the parser.
+ *
+ * The results of both stages are cached in a DFA. Unlike in ANTLR, this includes the second stage,
+ * which uses a separate DFA for each rule stack.
+ */
 function adaptivePredict(
     this: BaseParser,
     dfaCaches: DFACache[],
@@ -441,26 +426,23 @@ function adaptivePredict(
     incomplete: boolean
 ): number | AdaptivePredictError {
     const dfa = dfaCaches[decision](predicateSet)
-    let start = dfa.start
-    if (start === undefined) {
-        const closure = computeStartState(dfa.atnStartState as ATNState, dfa.callers)
-        start = addDFAState(dfa, newDFAState(closure))
-        dfa.start = start
-    }
-
-    const alt = performLookahead.apply(this, [dfa, start, predicateSet, logging, incomplete])
-    return alt
+    return performLookahead.apply(this, [dfa, predicateSet, logging, incomplete])
 }
 
 function performLookahead(
     this: BaseParser,
     dfa: DFA,
-    s0: DFAState,
     predicateSet: PredicateSet,
     logging: AmbiguityReport,
     incomplete: boolean,
 ): number | AdaptivePredictError {
-    let previousD = s0
+    let previousD = dfa.start
+    if (previousD === undefined) {
+        const fullCtx = dfa.context !== undefined
+        const closure = computeStartState(dfa.atnStartState, dfa.context ?? EMPTY_CONTEXT, fullCtx, predicateSet)
+        previousD = addDFAState(dfa, newDFAState(closure))
+        dfa.start = previousD
+    }
 
     let i = 1
     const path: IToken[] = []
@@ -470,21 +452,31 @@ function performLookahead(
     while (true) {
         let d = getExistingTargetState(previousD, t)
         if (d === undefined) {
-            d = computeLookaheadTarget.apply(this, [dfa, previousD, t, i, predicateSet, logging])
+            d = computeLookaheadTarget(dfa, previousD, t)
         }
 
         if (d === DFA_ERROR) {
-            return buildAdaptivePredictError(path, previousD, t)
+            return buildAdaptivePredictError(path, previousD.configs, t)
         }
 
         if (d.isAcceptState === true) {
             if (incomplete === true && tokenMatcher(t, EOF)) {
                 // We run into this case, when we reached the end of the input, but we are in the middle of evaluating a lookahead sequence
                 // The sequence is incomplete, but we can still make an educated guess on which alternative is more likely to be correct
-                const bestGuess = getBestGuess(previousD, predicateSet)
+                const bestGuess = getBestGuess(previousD.configs)
                 if (bestGuess !== undefined) {
                     return bestGuess
                 }
+            }
+            if (d.requiresFullContext === true) {
+                const contextDFA = getContextDFA(this, dfa)
+                if (contextDFA !== undefined) {
+                    return performLookahead.apply(this, [contextDFA, predicateSet, logging, incomplete])
+                }
+            }
+            if (d.reportAmbiguity === true) {
+                d.reportAmbiguity = false
+                reportLookaheadAmbiguity.apply(this, [dfa, i - 1, d.configs.alts, logging])
             }
             return d.prediction
         }
@@ -498,37 +490,92 @@ function performLookahead(
 }
 
 function computeLookaheadTarget(
-    this: BaseParser,
     dfa: DFA,
     previousD: DFAState,
-    token: IToken,
-    lookahead: number,
-    predicateSet: PredicateSet,
-    logging: AmbiguityReport
+    token: IToken
 ): DFAState {
-    const reach = computeReachSet(previousD.configs, token, predicateSet, dfa.callers)
-    if (reach.size === 0) {
+    const fullCtx = dfa.context !== undefined
+    const reach = computeReachSet(previousD.configs, token, fullCtx)
+    if (reach === undefined) {
         addDFAEdge(dfa, previousD, token, DFA_ERROR)
         return DFA_ERROR
     }
 
     let newState = newDFAState(reach)
-    const predictedAlt = getUniqueAlt(reach, predicateSet)
+    const predictedAlt = getUniqueAlt(reach)
 
     if (predictedAlt !== undefined) {
         newState.isAcceptState = true
         newState.prediction = predictedAlt
-        newState.configs.uniqueAlt = predictedAlt
-    } else if (hasConflictTerminatingPrediction(reach)) {
-        const prediction = min(reach.alts)!
-        newState.isAcceptState = true
-        newState.prediction = prediction
-        newState.configs.uniqueAlt = prediction
-        reportLookaheadAmbiguity.apply(this, [dfa, lookahead, reach.alts, logging])
+    } else if (!fullCtx) {
+        if (hasConflictTerminatingPrediction(reach)) {
+            // The conflict might not exist in the actual context
+            // The prediction is only used if that context is not available
+            newState.isAcceptState = true
+            newState.requiresFullContext = true
+            newState.prediction = min(reach.alts)!
+        }
+    } else {
+        // Multiple alternatives match the same input, even in the actual context
+        // Nothing can be learned behind the end of the input, so the prediction is resolved there in any case
+        const viableAlt = getSingleViableAlt(getConflictingAltSubsets(reach))
+            ?? (tokenMatcher(token, EOF) ? min(reach.alts) : undefined)
+        if (viableAlt !== undefined) {
+            newState.isAcceptState = true
+            newState.reportAmbiguity = true
+            newState.prediction = viableAlt
+        }
     }
 
     newState = addDFAEdge(dfa, previousD, token, newState)
     return newState
+}
+
+interface ParserInternals {
+    RULE_STACK: number[]
+    RULE_STACK_IDX: number
+    RULE_OCCURRENCE_STACK: number[]
+    shortRuleNameToFull: Record<number, string>
+}
+
+// The DFAs of a decision are dropped once this many rule stacks were seen, so that their number stays bounded
+const MAX_CONTEXT_DFAS = 1000
+
+// Returns the DFA which predicts the decision with the current rule stack of the parser.
+// Chevrotain has no public API for that stack, so this returns `undefined` if it is not as expected.
+function getContextDFA(parser: BaseParser, dfa: DFA): DFA | undefined {
+    const internals = parser as unknown as ParserInternals
+    const depth = internals.RULE_STACK_IDX
+    let key = String(internals.RULE_STACK[0])
+    for (let i = 1; i <= depth; i++) {
+        key += "," + internals.RULE_STACK[i] + ":" + internals.RULE_OCCURRENCE_STACK[i]
+    }
+    const contextDFAs = (dfa.contextDFAs ??= new Map())
+    let contextDFA = contextDFAs.get(key)
+    if (contextDFA === undefined) {
+        const atn = dfa.atnStartState.atn
+        let context = EMPTY_CONTEXT
+        for (let i = 1; i <= depth; i++) {
+            const caller = internals.shortRuleNameToFull[internals.RULE_STACK[i - 1]]
+            const callee = internals.shortRuleNameToFull[internals.RULE_STACK[i]]
+            const followState = atn.callSites[buildCallSiteKey(caller, callee, internals.RULE_OCCURRENCE_STACK[i])]
+            if (followState === undefined) {
+                return undefined
+            }
+            context = pushContext(context, followState)
+        }
+        if (contextDFAs.size >= MAX_CONTEXT_DFAS) {
+            contextDFAs.clear()
+        }
+        contextDFA = {
+            atnStartState: dfa.atnStartState,
+            decision: dfa.decision,
+            states: {},
+            context
+        }
+        contextDFAs.set(key, contextDFA)
+    }
+    return contextDFA
 }
 
 function reportLookaheadAmbiguity(
@@ -603,11 +650,11 @@ function getProductionDslName(prod: IProductionWithOccurrence): string {
 
 function buildAdaptivePredictError(
     path: IToken[],
-    previous: DFAState,
+    previous: ATNConfigSet,
     current: IToken
 ): AdaptivePredictError {
     const nextTransitions = flatMap(
-        previous.configs.elements,
+        previous.elements,
         (e) => e.state.transitions
     )
     const nextTokenTypes = uniqBy(
@@ -619,8 +666,20 @@ function buildAdaptivePredictError(
     return {
         actualToken: current,
         possibleTokenTypes: nextTokenTypes,
-        tokenPath: path
+        tokenPath: path,
+        finishedAlt: getAltThatFinishedDecisionRule(previous)
     }
+}
+
+function getAltThatFinishedDecisionRule(configs: ATNConfigSet): number | undefined {
+    let alt: number | undefined
+    for (const c of configs.elements) {
+        const finished = c.reachesIntoOuterContext > 0 || (c.state.type === ATN_RULE_STOP && c.context.hasEmptyPath())
+        if (finished && (alt === undefined || c.alt < alt)) {
+            alt = c.alt
+        }
+    }
+    return alt
 }
 
 function getExistingTargetState(
@@ -633,18 +692,21 @@ function getExistingTargetState(
 function computeReachSet(
     configs: ATNConfigSet,
     token: IToken,
-    predicateSet: PredicateSet,
-    callers?: Map<Rule, ATNState[]>
-): ATNConfigSet {
-    const intermediate = new ATNConfigSet()
-    const skippedStopStates: ATNConfig[] = []
+    fullCtx: boolean
+): ATNConfigSet | undefined {
+    const mergeCache: MergeCache = new Map()
+    const intermediate = new ATNConfigSet(fullCtx)
+    const endOfInput = tokenMatcher(token, EOF)
+    let skippedStopStates: ATNConfig[] | undefined
 
     for (const c of configs.elements) {
-        if (predicateSet.is(c.alt) === false) {
-            continue
-        }
         if (c.state.type === ATN_RULE_STOP) {
-            skippedStopStates.push(c)
+            // The config has reached the end of the entry rule, so it cannot match a token
+            // Without the rule stack, it only stands for the end of the input
+            // With it, the config also remains for other tokens under the condition below
+            if (fullCtx || endOfInput) {
+                (skippedStopStates ??= []).push(c)
+            }
             continue
         }
         const transitionLength = c.state.transitions.length
@@ -655,36 +717,57 @@ function computeReachSet(
                 intermediate.add({
                     state: target,
                     alt: c.alt,
-                    stack: c.stack
-                })
+                    context: c.context,
+                    reachesIntoOuterContext: c.reachesIntoOuterContext
+                }, mergeCache)
             }
         }
     }
 
     let reach: ATNConfigSet | undefined
 
-    if (skippedStopStates.length === 0 && intermediate.size === 1) {
-        reach = intermediate
+    if (skippedStopStates === undefined && !endOfInput) {
+        // The closure is not required if the alternative is already unique
+        if (intermediate.size === 1 || getUniqueAlt(intermediate) !== undefined) {
+            reach = intermediate
+        }
     }
 
     if (reach === undefined) {
-        reach = new ATNConfigSet()
-        const outer = createOuterContext(callers)
+        reach = new ATNConfigSet(fullCtx)
+        const closureBusy: ClosureBusy = new Map()
         for (const c of intermediate.elements) {
-            closure(c, reach, outer)
+            closure(c, reach, closureBusy, mergeCache)
         }
     }
 
-    // When simulating the outer context, stop states only remain for rules without call sites
-    // Nothing can follow those rules, so they only match the end of the input
-    const stopStatesMatch = callers === undefined || tokenMatcher(token, EOF)
-    if (stopStatesMatch && skippedStopStates.length > 0 && !hasConfigInRuleStopState(reach)) {
+    if (endOfInput) {
+        // Nothing follows the end of the input, only the configs which completed their rule remain
+        reach = removeAllConfigsNotInRuleStopState(reach, mergeCache)
+    }
+
+    // With the full context, the configs which already reached the end of the entry rule only remain
+    // if no other config reached it by matching the token, so that the longest match takes precedence
+    if (skippedStopStates !== undefined && (!fullCtx || !hasConfigInRuleStopState(reach))) {
         for (const c of skippedStopStates) {
-            reach.add(c)
+            reach.add(c, mergeCache)
         }
     }
 
-    return reach
+    return reach.size === 0 ? undefined : reach
+}
+
+function removeAllConfigsNotInRuleStopState(configs: ATNConfigSet, mergeCache: MergeCache): ATNConfigSet {
+    if (allConfigsInRuleStopStates(configs)) {
+        return configs
+    }
+    const result = new ATNConfigSet(configs.fullCtx)
+    for (const c of configs.elements) {
+        if (c.state.type === ATN_RULE_STOP) {
+            result.add(c, mergeCache)
+        }
+    }
+    return result
 }
 
 function getReachableTarget(
@@ -700,18 +783,13 @@ function getReachableTarget(
     return undefined
 }
 
-function getUniqueAlt(
-    configs: ATNConfigSet,
-    predicateSet: PredicateSet
-): number | undefined {
+function getUniqueAlt(configs: ATNConfigSet): number | undefined {
     let alt: number | undefined
     for (const c of configs.elements) {
-        if (predicateSet.is(c.alt) === true) {
-            if (alt === undefined) {
-                alt = c.alt
-            } else if (alt !== c.alt) {
-                return undefined
-            }
+        if (alt === undefined) {
+            alt = c.alt
+        } else if (alt !== c.alt) {
+            return undefined
         }
     }
     return alt
@@ -722,6 +800,7 @@ function newDFAState(closure: ATNConfigSet): DFAState {
         configs: closure,
         edges: {},
         isAcceptState: false,
+        requiresFullContext: false,
         prediction: -1
     }
 }
@@ -758,70 +837,103 @@ function addDFAState(dfa: DFA, state: DFAState): DFAState {
     return state
 }
 
-function computeStartState(atnState: ATNState, callers?: Map<Rule, ATNState[]>): ATNConfigSet {
-    const configs = new ATNConfigSet()
-    const outer = createOuterContext(callers)
+function computeStartState(
+    atnState: DecisionState,
+    context: PredictionContext,
+    fullCtx: boolean,
+    predicateSet: PredicateSet
+): ATNConfigSet {
+    const mergeCache: MergeCache = new Map()
+    const configs = new ATNConfigSet(fullCtx)
 
     const numberOfTransitions = atnState.transitions.length
     for (let i = 0; i < numberOfTransitions; i++) {
-        const target = atnState.transitions[i].target
-        const config: ATNConfig = {
-            state: target,
-            alt: i,
-            stack: []
+        if (predicateSet.is(i) === false) {
+            continue
         }
-        closure(config, configs, outer)
+        const config: ATNConfig = {
+            state: atnState.transitions[i].target,
+            alt: i,
+            context,
+            reachesIntoOuterContext: 0
+        }
+        closure(config, configs, new Map(), mergeCache)
     }
 
     return configs
 }
 
-interface OuterContext {
-    callers: Map<Rule, ATNState[]>
-    // Rule stop configs for which the call sites have already been entered
-    // Guards against infinite recursion through (transitively) recursive rules
-    visited: Set<string>
+// The configs which already left a rule through its stop state during a closure
+// Guards against infinite recursion through (transitively) recursive rules
+type ClosureBusy = Map<number, ATNConfig[]>
+
+// Returns false if the config is already part of the set
+function addToClosureBusy(closureBusy: ClosureBusy, config: ATNConfig): boolean {
+    const hash = getATNConfigHash(config)
+    const bucket = closureBusy.get(hash)
+    if (bucket === undefined) {
+        closureBusy.set(hash, [config])
+        return true
+    }
+    for (const existing of bucket) {
+        if (equalATNConfigs(existing, config)) {
+            return false
+        }
+    }
+    bucket.push(config)
+    return true
 }
 
-function createOuterContext(callers?: Map<Rule, ATNState[]>): OuterContext | undefined {
-    return callers ? { callers, visited: new Set() } : undefined
-}
-
-function closure(config: ATNConfig, configs: ATNConfigSet, outer?: OuterContext): void {
-    const p = config.state
-
-    if (p.type === ATN_RULE_STOP) {
-        if (config.stack.length > 0) {
-            const atnStack = [...config.stack]
-            const followState = atnStack.pop()!
-            const followConfig: ATNConfig = {
-                state: followState,
-                alt: config.alt,
-                stack: atnStack
-            }
-            closure(followConfig, configs, outer)
-        } else {
-            const followStates = outer?.callers.get(p.rule)
-            if (followStates === undefined) {
-                // Dipping into outer context, simply add the config
-                // This will stop computation once every config is at the rule stop state
-                configs.add(config)
-            } else {
-                // Dipping into outer context, continue at every call site of the rule
-                const key = getATNConfigKey(config)
-                if (!outer!.visited.has(key)) {
-                    outer!.visited.add(key)
-                    for (const followState of followStates) {
-                        closure({ state: followState, alt: config.alt, stack: [] }, configs, outer)
-                    }
+function closure(
+    config: ATNConfig,
+    configs: ATNConfigSet,
+    closureBusy: ClosureBusy,
+    mergeCache: MergeCache
+): void {
+    if (config.state.type === ATN_RULE_STOP) {
+        const context = config.context
+        if (!context.isEmpty()) {
+            // Return to the callers of the rule
+            const length = context.returnStates.length
+            for (let i = 0; i < length; i++) {
+                const returnState = context.returnStates[i]
+                if (returnState !== EMPTY_RETURN_STATE) {
+                    closure({
+                        state: returnState,
+                        alt: config.alt,
+                        context: context.parents[i]!,
+                        reachesIntoOuterContext: config.reachesIntoOuterContext
+                    }, configs, closureBusy, mergeCache)
+                } else if (configs.fullCtx) {
+                    configs.add({ ...config, context: EMPTY_CONTEXT }, mergeCache)
+                } else {
+                    closureWork(config, configs, closureBusy, mergeCache)
                 }
             }
+            return
+        } else if (configs.fullCtx) {
+            // Reached the end of the entry rule
+            configs.add(config, mergeCache)
+            return
         }
-        return
+        // The caller of the rule is unknown, `closureWork` continues at all of its call sites
     }
+    closureWork(config, configs, closureBusy, mergeCache)
+}
 
-    if (!p.epsilonOnlyTransitions) {
-        configs.add(config)
+function closureWork(
+    config: ATNConfig,
+    configs: ATNConfigSet,
+    closureBusy: ClosureBusy,
+    mergeCache: MergeCache
+): void {
+    const p = config.state
+    const leavesRule = p.type === ATN_RULE_STOP
+
+    // A rule might be the entry rule, no matter how many call sites it has
+    // Its stop state has to remain as well, so that the alternative is still viable at the end of the input
+    if (!p.epsilonOnlyTransitions || leavesRule) {
+        configs.add(config, mergeCache)
     }
 
     const transitionLength = p.transitions.length
@@ -830,7 +942,13 @@ function closure(config: ATNConfig, configs: ATNConfigSet, outer?: OuterContext)
         const c = getEpsilonTarget(config, transition)
 
         if (c !== undefined) {
-            closure(c, configs, outer)
+            if (leavesRule) {
+                c.reachesIntoOuterContext++
+                if (!addToClosureBusy(closureBusy, c)) {
+                    continue
+                }
+            }
+            closure(c, configs, closureBusy, mergeCache)
         }
     }
 }
@@ -843,14 +961,15 @@ function getEpsilonTarget(
         return {
             state: transition.target,
             alt: config.alt,
-            stack: config.stack
+            context: config.context,
+            reachesIntoOuterContext: config.reachesIntoOuterContext
         }
     } else if (transition instanceof RuleTransition) {
-        const stack = [...config.stack, transition.followState]
         return {
             state: transition.target,
             alt: config.alt,
-            stack
+            context: pushContext(config.context, transition.followState),
+            reachesIntoOuterContext: config.reachesIntoOuterContext
         }
     }
     return undefined
@@ -874,59 +993,84 @@ function allConfigsInRuleStopStates(configs: ATNConfigSet): boolean {
     return true
 }
 
+// Whether the prediction without the full context cannot make any progress on the configs:
+// Multiple alternatives are at the same state with the same context,
+// and no state is left which could tell the alternatives apart later on.
 function hasConflictTerminatingPrediction(configs: ATNConfigSet): boolean {
     if (allConfigsInRuleStopStates(configs)) {
         return true
     }
-    const altSets = getConflictingAltSets(configs.elements)
-    const heuristic =
-        hasConflictingAltSet(altSets) && !hasStateAssociatedWithOneAlt(altSets)
-    return heuristic
+    return hasConflictingAltSubset(getConflictingAltSubsets(configs)) && !hasStateAssociatedWithOneAlt(configs)
 }
 
-function getConflictingAltSets(
-    configs: readonly ATNConfig[]
-): Map<string, Record<number, boolean>> {
-    const configToAlts = new Map<string, Record<number, boolean>>()
-    for (const c of configs) {
-        const key = getATNConfigKey(c, false)
-        let alts = configToAlts.get(key)
+// Groups the alternatives of the configs by their state and context
+function getConflictingAltSubsets(configs: ATNConfigSet): Set<number>[] {
+    const buckets = new Map<number, { config: ATNConfig, alts: Set<number> }[]>()
+    const subsets: Set<number>[] = []
+    for (const c of configs.elements) {
+        const hash = hashCombine(c.state.stateNumber, c.context.hash)
+        let bucket = buckets.get(hash)
+        if (bucket === undefined) {
+            bucket = []
+            buckets.set(hash, bucket)
+        }
+        let entry = bucket.find(e => e.config.state.stateNumber === c.state.stateNumber && e.config.context.equals(c.context))
+        if (entry === undefined) {
+            entry = { config: c, alts: new Set() }
+            bucket.push(entry)
+            subsets.push(entry.alts)
+        }
+        entry.alts.add(c.alt)
+    }
+    return subsets
+}
+
+function hasConflictingAltSubset(altSubsets: Set<number>[]): boolean {
+    for (const alts of altSubsets) {
+        if (alts.size > 1) {
+            return true
+        }
+    }
+    return false
+}
+
+function hasStateAssociatedWithOneAlt(configs: ATNConfigSet): boolean {
+    const stateToAlts = new Map<number, Set<number>>()
+    for (const c of configs.elements) {
+        let alts = stateToAlts.get(c.state.stateNumber)
         if (alts === undefined) {
-            alts = {}
-            configToAlts.set(key, alts)
+            alts = new Set()
+            stateToAlts.set(c.state.stateNumber, alts)
         }
-        alts[c.alt] = true
+        alts.add(c.alt)
     }
-    return configToAlts
-}
-
-function hasConflictingAltSet(
-    altSets: Map<string, Record<number, boolean>>
-): boolean {
-    for (const value of Array.from(altSets.values())) {
-        if (Object.keys(value).length > 1) {
+    for (const alts of Array.from(stateToAlts.values())) {
+        if (alts.size === 1) {
             return true
         }
     }
     return false
 }
 
-function hasStateAssociatedWithOneAlt(
-    altSets: Map<string, Record<number, boolean>>
-): boolean {
-    for (const value of Array.from(altSets.values())) {
-        if (Object.keys(value).length === 1) {
-            return true
+// Returns the alternative which every subset resolves to by choosing its first alternative, if there is one
+function getSingleViableAlt(altSubsets: Set<number>[]): number | undefined {
+    let result: number | undefined
+    for (const alts of altSubsets) {
+        const minAlt = min(Array.from(alts))!
+        if (result === undefined) {
+            result = minAlt
+        } else if (result !== minAlt) {
+            return undefined
         }
     }
-    return false
+    return result
 }
 
-function getBestGuess(state: DFAState, predicateSet: PredicateSet): number | undefined {
+function getBestGuess(configs: ATNConfigSet): number | undefined {
     let bestAlt: number | undefined = undefined
-    for (const c of state.configs.elements) {
-        // Ignore invalid and stop states
-        if (predicateSet.is(c.alt) === false || c.state.type === ATN_RULE_STOP) {
+    for (const c of configs.elements) {
+        // Ignore stop states
+        if (c.state.type === ATN_RULE_STOP) {
             continue
         }
         if (bestAlt === undefined) {

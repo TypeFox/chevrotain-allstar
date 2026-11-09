@@ -27,12 +27,18 @@ export function buildATNKey(rule: Rule, type: LookaheadProductionType, occurrenc
     return `${rule.name}_${type}_${occurrence}`;
 }
 
+export function buildCallSiteKey(caller: string, callee: string, occurrence: number): string {
+    return `${caller}_${callee}_${occurrence}`;
+}
+
 export interface ATN {
     decisionMap: Record<string, DecisionState>
     states: ATNState[]
     decisionStates: DecisionState[]
     ruleToStartState: Map<Rule, RuleStartState>
     ruleToStopState: Map<Rule, RuleStopState>
+    // Maps each rule call to the state at which the calling rule continues, see `buildCallSiteKey`
+    callSites: Record<string, ATNState>
 }
 
 export const ATN_INVALID_TYPE = 0
@@ -191,6 +197,7 @@ export function createATN(rules: Rule[]): ATN {
         decisionStates: [],
         ruleToStartState: new Map(),
         ruleToStopState: new Map(),
+        callSites: {},
         states: []
     }
     createRuleStartAndStopATNStates(atn, rules)
@@ -203,7 +210,28 @@ export function createATN(rules: Rule[]): ATN {
         }
         buildRuleHandle(atn, rule, ruleBlock)
     }
+    // States are numbered by their index on creation, which is no longer unique once states were removed
+    atn.states.forEach((state, index) => (state.stateNumber = index))
+    linkCallSites(atn)
     return atn
+}
+
+// Connects the stop state of each rule to the follow states of its call sites.
+// A prediction which runs into the end of a rule without knowing its caller continues at all of them.
+function linkCallSites(atn: ATN): void {
+    const callSites: [RuleStopState, ATNState][] = []
+    for (const state of atn.states) {
+        for (const transition of state.transitions) {
+            if (transition instanceof RuleTransition) {
+                const key = buildCallSiteKey(state.rule.name, transition.rule.name, state.production.idx)
+                atn.callSites[key] = transition.followState
+                callSites.push([atn.ruleToStopState.get(transition.rule)!, transition.followState])
+            }
+        }
+    }
+    for (const [stop, followState] of callSites) {
+        epsilon(stop, followState)
+    }
 }
 
 function createRuleStartAndStopATNStates(atn: ATN, rules: Rule[]): void {
