@@ -4,7 +4,7 @@
  * terms of the MIT License, which is available in the project root.
  ******************************************************************************/
 
-import { createToken, EmbeddedActionsParser, EOF, IToken, TokenType } from "chevrotain"
+import { createToken, EmbeddedActionsParser, EMPTY_ALT, EOF, IToken, TokenType } from "chevrotain"
 import { LLStarLookaheadStrategy } from "./all-star-lookahead"
 import { createATN } from "./atn"
 import { describe, expect, it } from "vitest"
@@ -580,6 +580,114 @@ describe("ATN Simulator", () => {
             expect(parse(parser, p => p.Main(), A, B, C, C)).toEqual([])
             expect(parse(parser, p => p.Main(), X, A, B, C, B, C)).toEqual([])
             expect(parse(parser, p => p.Main(), A, C)).toEqual([])
+        })
+    })
+
+    describe("Gated alternation at the end of the input", () => {
+        const A = createToken({ name: "A", pattern: "a" })
+        const Id = createToken({ name: "Id", pattern: "id" })
+
+        // Equivalent to the guarded groups of Langium: `Simple<P>: (<P> Id) (<P> Id);`
+        class GatedGroupParser extends EmbeddedActionsParser {
+            constructor() {
+                super([A, Id], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({ logging: () => {} })
+                })
+                this.performSelfAnalysis()
+            }
+
+            Main = this.RULE("Main", (enabled: boolean) => {
+                this.CONSUME(A)
+                this.SUBRULE(this.Simple, { ARGS: [enabled] })
+            })
+
+            Simple = this.RULE("Simple", (enabled: boolean) => {
+                this.OR1([
+                    { GATE: () => enabled, ALT: () => this.CONSUME1(Id) },
+                    { GATE: () => !enabled, ALT: EMPTY_ALT() }
+                ])
+                this.OR2([
+                    { GATE: () => enabled, ALT: () => this.CONSUME2(Id) },
+                    { GATE: () => !enabled, ALT: EMPTY_ALT() }
+                ])
+            })
+        }
+
+        function parse(enabled: boolean, ...tokens: TokenType[]) {
+            const parser = new GatedGroupParser()
+            parser.input = tokens.map(e => createRegularToken(e))
+            parser.Main(enabled)
+            return parser.errors.map(e => e.name)
+        }
+
+        it("Should terminate if only the empty alternative remains at the end of the input", () => {
+            expect(parse(false, A)).toEqual([])
+        })
+
+        it("Should report input which the empty alternative does not match", () => {
+            expect(parse(false, A, Id)).not.toEqual([])
+        })
+
+        it("Should parse the gated alternative", () => {
+            expect(parse(true, A, Id, Id)).toEqual([])
+            expect(parse(true, A)).not.toEqual([])
+            expect(parse(true, A, Id)).not.toEqual([])
+        })
+    })
+
+    describe("Alternative which finished before the input stopped matching", () => {
+        const A = createToken({ name: "A", pattern: "a" })
+        const B = createToken({ name: "B", pattern: "b" })
+        const C = createToken({ name: "C", pattern: "c" })
+        const D = createToken({ name: "D", pattern: "d" })
+
+        // Both alternatives share the prefix `A B`, the second one can already end after `A`
+        class SharedPrefixParser extends EmbeddedActionsParser {
+            constructor() {
+                super([A, B, C, D], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({ logging: () => {} })
+                })
+                this.performSelfAnalysis()
+            }
+
+            Main = this.RULE("Main", () => {
+                this.OR([
+                    {
+                        ALT: () => {
+                            this.CONSUME1(A)
+                            this.CONSUME1(B)
+                            this.CONSUME(C)
+                        }
+                    },
+                    {
+                        ALT: () => {
+                            this.CONSUME2(A)
+                            this.OPTION(() => {
+                                this.CONSUME2(B)
+                                this.CONSUME(D)
+                            })
+                        }
+                    }
+                ])
+            })
+        }
+
+        function parse(...tokens: TokenType[]) {
+            const parser = new SharedPrefixParser()
+            parser.input = tokens.map(e => createRegularToken(e))
+            parser.Main()
+            return parser.errors.map(e => e.name)
+        }
+
+        it("Should parse valid input", () => {
+            expect(parse(A, B, C)).toEqual([])
+            expect(parse(A, B, D)).toEqual([])
+            expect(parse(A)).toEqual([])
+        })
+
+        it("Should report the error behind the shared prefix", () => {
+            // The second alternative finished after `A`, but is no longer part of the prediction once the input stops matching
+            expect(parse(A, B, B)).toEqual(["MismatchedTokenException"])
         })
     })
 

@@ -456,7 +456,7 @@ function performLookahead(
         }
 
         if (d === DFA_ERROR) {
-            return buildAdaptivePredictError(path, previousD.configs, t)
+            return buildAdaptivePredictError(dfa, path, previousD.configs, t)
         }
 
         if (d.isAcceptState === true) {
@@ -649,6 +649,7 @@ function getProductionDslName(prod: IProductionWithOccurrence): string {
 }
 
 function buildAdaptivePredictError(
+    dfa: DFA,
     path: IToken[],
     previous: ATNConfigSet,
     current: IToken
@@ -667,8 +668,25 @@ function buildAdaptivePredictError(
         actualToken: current,
         possibleTokenTypes: nextTokenTypes,
         tokenPath: path,
-        finishedAlt: getAltThatFinishedDecisionRule(previous)
+        finishedAlt: getLastFinishedAlt(dfa, path)
     }
+}
+
+// Returns the alternative which reached the end of the rule of the decision last, before the input stopped matching.
+// Such an alternative usually doesn't survive until the mismatch: Its configs are dropped
+// as soon as a token doesn't follow the rule, even though other alternatives still match that token.
+// Therefore, this walks along all states of the lookahead path. Their edges already exist at this point.
+function getLastFinishedAlt(dfa: DFA, path: IToken[]): number | undefined {
+    let state = dfa.start
+    let alt: number | undefined
+    for (let i = 0; state !== undefined && state !== DFA_ERROR; i++) {
+        alt = getAltThatFinishedDecisionRule(state.configs) ?? alt
+        if (i >= path.length) {
+            break
+        }
+        state = getExistingTargetState(state, path[i])
+    }
+    return alt
 }
 
 function getAltThatFinishedDecisionRule(configs: ATNConfigSet): number | undefined {
@@ -825,7 +843,11 @@ function addDFAState(dfa: DFA, state: DFAState): DFAState {
     let mapKey = state.configs.key
     let existing = dfa.states[mapKey]
     // The key is a hash; on a collision with a different config set, probe the next key
-    while (existing !== undefined && !existing.configs.equals(state.configs)) {
+    // The start state is never an accept state, even if its configs already decide the prediction.
+    // At the end of the input, the reach set can be equal to the configs of the start state.
+    // The accept state of that reach set has to remain a separate state:
+    // Otherwise, the start state loops into itself and the prediction never terminates.
+    while (existing !== undefined && (existing.isAcceptState !== state.isAcceptState || !existing.configs.equals(state.configs))) {
         mapKey += "!"
         existing = dfa.states[mapKey]
     }
