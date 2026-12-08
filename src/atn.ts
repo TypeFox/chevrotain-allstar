@@ -27,12 +27,18 @@ export function buildATNKey(rule: Rule, type: LookaheadProductionType, occurrenc
     return `${rule.name}_${type}_${occurrence}`;
 }
 
+export function buildCallSiteKey(caller: string, callee: string, occurrence: number): string {
+    return `${caller}_${callee}_${occurrence}`;
+}
+
 export interface ATN {
     decisionMap: Record<string, DecisionState>
     states: ATNState[]
     decisionStates: DecisionState[]
     ruleToStartState: Map<Rule, RuleStartState>
     ruleToStopState: Map<Rule, RuleStopState>
+    // Maps each rule call to the state at which the calling rule continues, see `buildCallSiteKey`
+    callSites: Record<string, ATNState>
 }
 
 export const ATN_INVALID_TYPE = 0
@@ -191,6 +197,7 @@ export function createATN(rules: Rule[]): ATN {
         decisionStates: [],
         ruleToStartState: new Map(),
         ruleToStopState: new Map(),
+        callSites: {},
         states: []
     }
     createRuleStartAndStopATNStates(atn, rules)
@@ -203,7 +210,28 @@ export function createATN(rules: Rule[]): ATN {
         }
         buildRuleHandle(atn, rule, ruleBlock)
     }
+    // States are numbered by their index on creation, which is no longer unique once states were removed
+    atn.states.forEach((state, index) => (state.stateNumber = index))
+    linkCallSites(atn)
     return atn
+}
+
+// Connects the stop state of each rule to the follow states of its call sites.
+// A prediction which runs into the end of a rule without knowing its caller continues at all of them.
+function linkCallSites(atn: ATN): void {
+    const callSites: [RuleStopState, ATNState][] = []
+    for (const state of atn.states) {
+        for (const transition of state.transitions) {
+            if (transition instanceof RuleTransition) {
+                const key = buildCallSiteKey(state.rule.name, transition.rule.name, state.production.idx)
+                atn.callSites[key] = transition.followState
+                callSites.push([atn.ruleToStopState.get(transition.rule)!, transition.followState])
+            }
+        }
+    }
+    for (const [stop, followState] of callSites) {
+        epsilon(stop, followState)
+    }
 }
 
 function createRuleStartAndStopATNStates(atn: ATN, rules: Rule[]): void {
@@ -382,20 +410,28 @@ function plus(
     })
     blkStart.loopback = loop
     end.loopback = loop
-    atn.decisionMap[buildATNKey(rule, sep ? 'RepetitionMandatoryWithSeparator' : 'RepetitionMandatory', plus.idx)] = loop;
     epsilon(blkEnd, loop) // block can see loop back
 
-    // Depending on whether we have a separator we put the exit transition at index 1 or 0
-    // This influences the chosen option in the lookahead DFA
+    // The continue edge is always at index 0 and the exit edge at index 1,
+    // consistent with all other decision states
     if (sep === undefined) {
         epsilon(loop, blkStart) // loop back to start
-        epsilon(loop, end) // exit
+        atn.decisionMap[buildATNKey(rule, 'RepetitionMandatory', plus.idx)] = loop
     } else {
-        epsilon(loop, end) // exit
         // loop back to start with separator
         epsilon(loop, sep.left)
         epsilon(sep.right, blkStart)
+        // Predict from a synthetic entry decision, analogous to the star loop's entry:
+        // enter the block (0) or skip to the follow set (1).
+        const entry = newState<StarLoopEntryState>(atn, rule, plus, {
+            type: ATN_STAR_LOOP_ENTRY
+        })
+        defineDecisionState(atn, entry)
+        epsilon(entry, blkStart)
+        epsilon(entry, end)
+        atn.decisionMap[buildATNKey(rule, 'RepetitionMandatoryWithSeparator', plus.idx)] = entry
     }
+    epsilon(loop, end) // exit
 
     return {
         left: blkStart,
