@@ -944,6 +944,57 @@ describe("ATN Simulator", () => {
         })
     })
 
+    describe("Incomplete input which already completes an alternative", () => {
+        const A = createToken({ name: "A", pattern: "a" })
+        const B = createToken({ name: "B", pattern: "b" })
+        const C = createToken({ name: "C", pattern: "c" })
+
+        // Main: R
+        // Other: R B C
+        // R: A B | A
+        class CompletedAlternativeParser extends EmbeddedActionsParser {
+            constructor() {
+                super([A, B, C], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({
+                        incomplete: true
+                    })
+                })
+                this.performSelfAnalysis()
+            }
+
+            Main = this.RULE("Main", () => {
+                this.SUBRULE(this.R)
+            })
+            Other = this.RULE("Other", () => {
+                this.SUBRULE(this.R)
+                this.CONSUME(B)
+                this.CONSUME(C)
+            })
+            R = this.RULE("R", () => {
+                this.OR([
+                    {
+                        ALT: () => {
+                            this.CONSUME1(A)
+                            this.CONSUME(B)
+                        }
+                    },
+                    {
+                        ALT: () => {
+                            this.CONSUME2(A)
+                        }
+                    }
+                ])
+            })
+        }
+
+        it("Should not replace the completed alternative by an incomplete one", () => {
+            const parser = new CompletedAlternativeParser()
+            parser.input = [createRegularToken(A)]
+            parser.Main()
+            expect(parser.errors).toHaveLength(0)
+        })
+    })
+
     describe("Ambiguity Detection", () => {
         const A = createToken({ name: "A" })
         const B = createToken({ name: "B" })

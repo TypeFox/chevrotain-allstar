@@ -455,29 +455,31 @@ function performLookahead(
             d = computeLookaheadTarget(dfa, previousD, t)
         }
 
-        if (incomplete === true && tokenMatcher(t, EOF)) {
-            // We run into this case, when we reached the end of the input, but we are in the middle of evaluating a lookahead sequence
-            // The sequence is incomplete, but we can still make an educated guess on which alternative is more likely to be correct
-            const bestGuess = getBestGuess(previousD.configs)
-            if (bestGuess !== undefined) {
-                return bestGuess
-            }
-            // The alternatives might only compete because all call sites were considered
-            // Unlike at a regular token, an error of the first stage doesn't imply an error of the second one here
-            const contextDFA = dfa.context === undefined ? getContextDFA(this, dfa) : undefined
-            if (contextDFA !== undefined) {
-                const result = performLookahead.apply(this, [contextDFA, predicateSet, logging, incomplete])
-                if (typeof result === "number") {
-                    return result
+        if (d === DFA_ERROR) {
+            if (incomplete === true && dfa.context === undefined && tokenMatcher(t, EOF)) {
+                // Unlike at a regular token, this error doesn't imply an error of the second stage:
+                // The alternatives might have competed until the end of the input only because all call sites were considered,
+                // while the actual context already decides between them before that
+                const contextDFA = getContextDFA(this, dfa)
+                if (contextDFA !== undefined) {
+                    const result = performLookahead.apply(this, [contextDFA, predicateSet, logging, incomplete])
+                    if (typeof result === "number") {
+                        return result
+                    }
                 }
             }
-        }
-
-        if (d === DFA_ERROR) {
             return buildAdaptivePredictError(dfa, path, previousD.configs, t)
         }
 
         if (d.isAcceptState === true) {
+            if (incomplete === true && tokenMatcher(t, EOF)) {
+                // We run into this case, when we reached the end of the input, but we are in the middle of evaluating a lookahead sequence
+                // The sequence is incomplete, but we can still make an educated guess on which alternative is more likely to be correct
+                const bestGuess = getBestGuess(previousD.configs)
+                if (bestGuess !== undefined) {
+                    return bestGuess
+                }
+            }
             if (d.requiresFullContext === true) {
                 const contextDFA = getContextDFA(this, dfa)
                 if (contextDFA !== undefined) {
