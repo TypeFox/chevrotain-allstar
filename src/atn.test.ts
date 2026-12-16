@@ -865,6 +865,85 @@ describe("ATN Simulator", () => {
         })
     })
 
+    describe("Incomplete input which is only ambiguous without the actual context", () => {
+        const OpenA = createToken({ name: "OpenA", pattern: "a<" })
+        const OpenB = createToken({ name: "OpenB", pattern: "b<" })
+        const Close = createToken({ name: "Close", pattern: ">" })
+        const Dot = createToken({ name: "Dot", pattern: "." })
+        const Sep = createToken({ name: "Sep", pattern: "::" })
+        const Id = createToken({ name: "Id", pattern: /[a-z]+/ })
+
+        // Ref: 'a<' Path '>' | 'b<' Path '.' ID '>'
+        // Path: (Prefix '::')? ID
+        // Prefix: ID ('.' ID)*
+        class PrefixParser extends EmbeddedActionsParser {
+            constructor() {
+                super([OpenA, OpenB, Close, Dot, Sep, Id], {
+                    lookaheadStrategy: new LLStarLookaheadStrategy({
+                        incomplete: true
+                    })
+                })
+                this.performSelfAnalysis()
+            }
+
+            prefix = false;
+            Ref = this.RULE("Ref", () => {
+                this.prefix = false;
+                this.OR([
+                    {
+                        ALT: () => {
+                            this.CONSUME(OpenA)
+                            this.SUBRULE1(this.Path)
+                            this.CONSUME1(Close)
+                        }
+                    },
+                    {
+                        ALT: () => {
+                            this.CONSUME(OpenB)
+                            this.SUBRULE2(this.Path)
+                            this.CONSUME(Dot)
+                            this.CONSUME(Id)
+                            this.CONSUME2(Close)
+                        }
+                    }
+                ])
+            })
+            Path = this.RULE("Path", () => {
+                this.OPTION(() => {
+                    this.prefix = true;
+                    this.SUBRULE(this.Prefix)
+                    this.CONSUME(Sep)
+                })
+                this.CONSUME(Id)
+            })
+            Prefix = this.RULE("Prefix", () => {
+                this.CONSUME1(Id)
+                this.MANY(() => {
+                    this.CONSUME(Dot)
+                    this.CONSUME2(Id)
+                })
+            })
+        }
+
+        function parse(...tokens: TokenType[]): PrefixParser {
+            const parser = new PrefixParser()
+            parser.input = tokens.map(e => createRegularToken(e))
+            parser.Ref()
+            return parser
+        }
+
+        it("Should pick the only alternative which is viable in the actual context", () => {
+            // A dot can only be part of the prefix in this context
+            expect(parse(OpenA, Id, Dot).prefix).toBe(true)
+            expect(parse(OpenA, Id, Dot, Id).prefix).toBe(true)
+        })
+
+        it("Should keep the prediction if the actual context doesn't decide either", () => {
+            expect(parse(OpenB, Id, Dot).prefix).toBe(false)
+            expect(parse(OpenB, Id, Dot, Id).prefix).toBe(false)
+        })
+    })
+
     describe("Ambiguity Detection", () => {
         const A = createToken({ name: "A" })
         const B = createToken({ name: "B" })
