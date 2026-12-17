@@ -456,6 +456,18 @@ function performLookahead(
         }
 
         if (d === DFA_ERROR) {
+            if (incomplete === true && dfa.context === undefined && tokenMatcher(t, EOF)) {
+                // Unlike at a regular token, this error doesn't imply an error of the second stage:
+                // The alternatives might have competed until the end of the input only because all call sites were considered,
+                // while the actual context already decides between them before that
+                const contextDFA = getContextDFA(this, dfa)
+                if (contextDFA !== undefined) {
+                    const result = performLookahead.apply(this, [contextDFA, predicateSet, logging, incomplete])
+                    if (typeof result === "number") {
+                        return result
+                    }
+                }
+            }
             return buildAdaptivePredictError(dfa, path, previousD.configs, t)
         }
 
